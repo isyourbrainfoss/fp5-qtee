@@ -2171,6 +2171,9 @@ class TouchWakeTest(WarmLoopTest.__base__):  # type: ignore[misc]
         WarmLoopTest.setUp(self)  # type: ignore[arg-type]
         self.screen: list[str] = []
         self.w.screen_on = lambda: self.screen.append("on")  # type: ignore[method-assign]
+        self.w.screen_off = lambda: self.screen.append("off")  # type: ignore[method-assign]
+        self.notes: list[str] = []
+        self.w.note = lambda text: self.notes.append(text)  # type: ignore[method-assign]
         self.sig = FakeSleepSignals()
 
         def is_locked(sid: str) -> bool | None:
@@ -2258,6 +2261,107 @@ class TouchWakeTest(WarmLoopTest.__base__):  # type: ignore[misc]
         self.step()
         self.assertEqual(self.resume.taken, 0)   # unlocked: no hold
 
+    def _arm_dark(self) -> FakeWarm:
+        self.panel[0] = False
+        self.step()
+        warm = self.started[0]
+        warm.say("SERVE idle")
+        self.step()
+        self.assertEqual(warm.sent, ["auth"])
+        warm.say("AUTH 1 arm mode=1 irq=4")
+        self.step()
+        return warm
+
+    def _resume(self, wakeup: int | None, fp: int | None = 179) -> None:
+        self.loop.fp_irq = lambda: fp  # type: ignore[method-assign]
+        self.loop.wakeup_irq = lambda: wakeup  # type: ignore[method-assign]
+        self.sig.events = [False]
+        self.step()
+
+    def test_spurious_fp_irq_reblanks_without_strike_or_hold(self) -> None:
+        warm = self._arm_dark()
+        failed = self.w.policy.failed
+        self._resume(179)
+        self.assertIsNotNone(self.loop.spurious_until)
+        self.assertEqual(self.resume.taken, 0)
+        self.assertEqual(self.delay.taken, 1)  # delay lock only; released at sleep
+        warm.say("skip leftover itype=0x0 esd=0")
+        self.step()
+        self.assertEqual(self.w.policy.failed, failed)
+        self.assertNotIn(("miss", "nomatch"), self.events)
+        self.assertNotIn(("haptic", "success"), self.events)
+        self.assertEqual(self.screen, [])
+        assert self.loop.spurious_until is not None
+        self.now[0] = self.loop.spurious_until - 0.05
+        self.step(0)
+        self.assertEqual(self.screen, [])
+        self.now[0] = self.loop.spurious_until
+        self.step(0)
+        self.assertEqual(self.screen, ["off"])
+        self.assertEqual(self.resume.taken, 0)
+        self.assertEqual(self.w.policy.failed, failed)
+        self.assertIn("spurious fp wake, reblank", self.notes)
+        self.assertIsNone(self.loop.spurious_until)
+
+    def test_fp_irq_finger_miss_keeps_the_screen_and_counts(self) -> None:
+        warm = self._arm_dark()
+        self._resume(179)
+        warm.say("AUTH 1 REAL DOWN itype=0x2", WarmLoopTest.FAIL)
+        self.step()
+        self.assertIsNone(self.loop.spurious_until)
+        self.assertEqual(self.resume.taken, 1)
+        self.assertIn(("miss", "nomatch"), self.events)
+        self.assertEqual(self.w.policy.failed, 1)
+        self.now[0] += 2.0
+        self.step(0)
+        self.assertEqual(self.screen, [])
+        self.assertFalse(any("spurious" in n for n in self.notes))
+
+    def test_fp_irq_match_unlocks_and_does_not_reblank(self) -> None:
+        warm = self._arm_dark()
+        self._resume(179)
+        warm.say("AUTH 1 REAL DOWN itype=0x2", self.HIT)
+        self.step()
+        self.assertEqual(len(self.unlocks()), 1)
+        self.assertEqual(self.screen, ["on"])
+        self.assertIsNone(self.loop.spurious_until)
+        self.assertEqual(self.w.policy.failed, 0)
+        self.now[0] += 2.0
+        self.step(0)
+        self.assertNotIn("off", self.screen)
+
+    def test_other_wakeup_irq_is_unchanged(self) -> None:
+        self._arm_dark()
+        self._resume(50)  # power key, RTC, modem: not the fp IRQ
+        self.assertIsNone(self.loop.spurious_until)
+        self.assertEqual(self.resume.taken, 1)
+        self.now[0] += 3.0
+        self.step(0)
+        self.assertEqual(self.screen, [])
+        self.assertFalse(any("spurious" in n for n in self.notes))
+
+    def test_unlocked_fp_irq_resume_does_not_reblank(self) -> None:
+        self._arm_dark()
+        self.lock[0] = False
+        self.sig.pending = True
+        self.step()  # see the unlock before the glitch window
+        self._resume(179)
+        self.assertIsNone(self.loop.spurious_until)
+        self.assertEqual(self.resume.taken, 0)
+        self.now[0] += 3.0
+        self.step(0)
+        self.assertEqual(self.screen, [])
+
+    def test_spurious_window_zero_disables_reblank(self) -> None:
+        self.loop.spurious_window = 0
+        self._arm_dark()
+        self._resume(179)
+        self.assertIsNone(self.loop.spurious_until)
+        self.assertEqual(self.resume.taken, 1)
+        self.now[0] += 3.0
+        self.step(0)
+        self.assertEqual(self.screen, [])
+
 
 class TouchWakeHelpersTest(unittest.TestCase):
     def test_sleep_signal(self) -> None:
@@ -2274,6 +2378,50 @@ class TouchWakeHelpersTest(unittest.TestCase):
         s = fp5_qtee_unlock.screen_on_args()
         self.assertIn("org.gnome.ScreenSaver.SetActive", s)
         self.assertEqual(s[-1], "false")
+        off = fp5_qtee_unlock.screen_off_args()
+        self.assertEqual(off[:-1], s[:-1])
+        self.assertEqual(off[-1], "true")
+
+    def test_spurious_window_and_irq_parse(self) -> None:
+        w = fp5_qtee_unlock.spurious_window_s
+        self.assertEqual(w(None), 1.5)
+        self.assertEqual(w(""), 1.5)
+        self.assertEqual(w("1500"), 1.5)
+        self.assertEqual(w("0"), 0.0)
+        self.assertEqual(w("-4"), 0.0)
+        self.assertEqual(w("nope"), 1.5)
+        irq = (
+            "  12:          1          0  gpio  1 Edge      other\n"
+            "179:          4          0  msmgpio  34 Edge      focaltech_fp\n"
+        )
+        self.assertEqual(fp5_qtee_unlock.focaltech_irq_from(irq), 179)
+        self.assertIsNone(fp5_qtee_unlock.focaltech_irq_from("179: 1  gpio  other\n"))
+        self.assertEqual(fp5_qtee_unlock.wakeup_irq_from("179\n"), 179)
+        self.assertIsNone(fp5_qtee_unlock.wakeup_irq_from("0\n"))
+        self.assertIsNone(fp5_qtee_unlock.wakeup_irq_from(""))
+        self.assertIsNone(fp5_qtee_unlock.wakeup_irq_from("nope"))
+        self.assertTrue(fp5_qtee_unlock.wake_irq_is_fp(179, 179))
+        self.assertFalse(fp5_qtee_unlock.wake_irq_is_fp(50, 179))
+        self.assertFalse(fp5_qtee_unlock.wake_irq_is_fp(None, 179))
+        self.assertFalse(fp5_qtee_unlock.wake_irq_is_fp(0, 0))
+        self.assertFalse(fp5_qtee_unlock.finger_line("skip leftover itype=0x0 esd=0"))
+        self.assertFalse(fp5_qtee_unlock.finger_line(
+            "AUTH FAIL 1 itype=0x0 esd=0 avgv=0 fid=0 rc=-1"))
+        self.assertTrue(fp5_qtee_unlock.finger_line("AUTH 1 REAL DOWN itype=0x2"))
+        self.assertTrue(fp5_qtee_unlock.finger_line(
+            "AUTH HIT 1 itype=0x2 avgv=304 fid=1403494260 rc=0"))
+        self.assertTrue(fp5_qtee_unlock.finger_line(
+            "AUTH FAIL 1 itype=0x2 esd=0 avgv=291 fid=0 rc=-11"))
+        with tempfile.TemporaryDirectory() as d:
+            proc = Path(d) / "interrupts"
+            proc.write_text(irq)
+            wake = Path(d) / "pm_wakeup_irq"
+            wake.write_text("179\n")
+            self.assertEqual(fp5_qtee_unlock.read_fp_irq(proc), 179)
+            self.assertEqual(fp5_qtee_unlock.read_wakeup_irq(wake), 179)
+            missing = Path(d) / "missing"
+            self.assertIsNone(fp5_qtee_unlock.read_fp_irq(missing))
+            self.assertIsNone(fp5_qtee_unlock.read_wakeup_irq(missing))
 
     def test_inhibitor_take_release(self) -> None:
         spawned: list[list[str]] = []

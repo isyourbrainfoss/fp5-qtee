@@ -163,6 +163,11 @@ DARK_ARM = os.environ.get("FP5_QTEE_DARK_ARM", "0") == "1"
 # off because gsd-power does not retry a refused suspend. A hit in the
 # dark unlocks and then asks Phosh to turn the screen on
 # (org.gnome.ScreenSaver.SetActive false).
+# Phosh also emits WakeUpScreen on every resume, so a focaltech IRQ with
+# no finger lights the panel. FP5_QTEE_SPURIOUS_FP_MS (default 1500, 0
+# disables) is how long a locked fp-IRQ resume may stay up with no finger
+# and no match. Then SetActive(true) blanks again. No buzz, no strike,
+# and no resume block inhibitor, so sleep is not held for a glitch.
 WAKE = os.environ.get("FP5_QTEE_WAKE", "0") == "1"
 if WAKE:
     WARM = True
@@ -171,6 +176,22 @@ try:
     RESUME_HOLD_S = max(0, int(os.environ.get("FP5_QTEE_WAKE_HOLD_S", "0")))
 except ValueError:
     RESUME_HOLD_S = 0
+
+
+def spurious_window_s(raw: str | None, default_ms: float = 1500.0) -> float:
+    """Seconds to wait for a finger after an fp-IRQ resume. 0 disables."""
+    if raw is None or raw.strip() == "":
+        return default_ms / 1000.0
+    try:
+        ms = float(raw)
+    except ValueError:
+        return default_ms / 1000.0
+    if ms <= 0:
+        return 0.0
+    return ms / 1000.0
+
+
+SPURIOUS_FP_S = spurious_window_s(os.environ.get("FP5_QTEE_SPURIOUS_FP_MS"))
 _SLEEP_SIGNAL = re.compile(r"PrepareForSleep \((true|false),\)")
 # After the panel goes off, ask LockedHint once a second this many times,
 # so the session can load while the screen is dark. Then stay quiet.
@@ -235,6 +256,19 @@ def screen_on_args() -> list[str]:
     return ["gdbus", "call", "--session", "--dest", "org.gnome.ScreenSaver",
             "--object-path", "/org/gnome/ScreenSaver",
             "--method", "org.gnome.ScreenSaver.SetActive", "false"]
+
+
+def screen_off_args() -> list[str]:
+    """Phosh: SetActive(true) blanks. Lock state is kept.
+
+    handle_set_active -> screen_saver_set_active -> phosh_shell_enable_power_save.
+    The primary monitor going off drops the suspend delay inhibitor Phosh
+    took in on_logind_prepare_for_sleep (notify_active_changed). Writing
+    bl_power or dpms would race that path.
+    """
+    return ["gdbus", "call", "--session", "--dest", "org.gnome.ScreenSaver",
+            "--object-path", "/org/gnome/ScreenSaver",
+            "--method", "org.gnome.ScreenSaver.SetActive", "true"]
 
 
 def inhibit_args(mode: str, seconds: int | None) -> list[str]:
@@ -307,6 +341,18 @@ def armed(line: str) -> bool:
 
 def is_down(line: str) -> bool:
     return _DOWN.match(line.strip()) is not None
+
+
+def finger_line(line: str) -> bool:
+    """True when this session line means a finger was on the sensor.
+
+    A match, a scored miss, a partial read, a too-fast tap, or REAL DOWN.
+    A bare IRQ ("skip leftover") is not a finger. AUTH FAIL itype=0x0 is
+    the arm command failing, and miss_kind already ignores it.
+    """
+    text = line.strip()
+    return (is_down(text) or is_toofast(text) or text.startswith("AUTH HIT ")
+            or miss_kind(text) is not None)
 
 
 def wake_press(down_at: float, arm_at: float | None,
@@ -1305,6 +1351,16 @@ class UnlockWatcher:
         except (subprocess.TimeoutExpired, OSError):
             self.note("screen on (phosh) failed")
 
+    def screen_off(self) -> None:
+        """Ask Phosh to blank (power save on). Best effort. Stays locked."""
+        try:
+            proc = subprocess.run(screen_off_args(), check=False, timeout=3,
+                                  stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL)
+            self.note(f"screen off (phosh) exit {proc.returncode}")
+        except (subprocess.TimeoutExpired, OSError):
+            self.note("screen off (phosh) failed")
+
     def wake_panel(self) -> None:
         """Ask the panel to come on. Never called for a miss."""
         request_panel_on()
@@ -1769,6 +1825,12 @@ class WarmLoop:
         self.delay_lock: Inhibitor | None = None
         self.resume_lock: Inhibitor | None = None
         self.sleeping = False
+        # Set on a locked resume whose wakeup IRQ is the fingerprint IRQ.
+        # Cleared by a finger, by sleep, or when the window elapses.
+        self.spurious_until: float | None = None
+        self.spurious_window = SPURIOUS_FP_S
+        self.fp_irq: Callable[[], int | None] = read_fp_irq
+        self.wakeup_irq: Callable[[], int | None] = read_wakeup_irq
         self.signals = signals
         self.panel = panel
         self.is_locked = is_locked
@@ -1896,6 +1958,9 @@ class WarmLoop:
             if line.startswith("SERVE reject"):
                 self.w.note(f"warm session: {line.strip()}")
                 continue
+            if finger_line(line):
+                # A real press. Leave the screen as Phosh lit it.
+                self._end_spurious()
             if armed(line):
                 self.saw_arm = True
                 self.press_nz = False
@@ -2028,6 +2093,7 @@ class WarmLoop:
         return state
 
     def _unlocked(self) -> None:
+        self.spurious_until = None
         self.believed_locked = False
         if self.keep_warm and self.warm is not None and self.warm.alive():
             # Stay loaded for the next lock. Nothing is armed while
@@ -2081,6 +2147,7 @@ class WarmLoop:
     def before_sleep(self) -> None:
         """Arm the sensor (finger-detect) if locked, then let sleep go on."""
         self.sleeping = True
+        self.spurious_until = None
         armed_now = False
         if self.warm is not None and self.believed_locked:
             if self.warm.idle and not self.armed:
@@ -2102,10 +2169,44 @@ class WarmLoop:
     def after_sleep(self) -> None:
         self.sleeping = False
         self.w.note(f"resume: armed={self.armed} {fp_wake_counts()}")
-        if self.resume_lock is not None and self.believed_locked:
-            self.resume_lock.take()
+        fp = self.fp_irq()
+        wake = self.wakeup_irq()
+        if (self.believed_locked and self.spurious_window > 0
+                and wake_irq_is_fp(wake, fp)):
+            # Do not take the block inhibitor yet. A glitch must be able
+            # to suspend. A finger before the deadline takes it then.
+            self.spurious_until = self.clock() + self.spurious_window
+        else:
+            self.spurious_until = None
+            if self.resume_lock is not None and self.believed_locked:
+                self.resume_lock.take()
         if self.delay_lock is not None:
             self.delay_lock.take()
+
+    def _end_spurious(self) -> None:
+        """This resume had a finger. Match the usual resume hold."""
+        if self.spurious_until is None:
+            return
+        self.spurious_until = None
+        if (self.resume_lock is not None and self.believed_locked
+                and not self.sleeping):
+            self.resume_lock.take()
+
+    def _reblank_if_spurious(self, now: float) -> None:
+        """Blank after an fp-IRQ resume that never saw a finger.
+
+        Called at the end of step(), after a same-step unlock has cleared
+        the window. Uses the lock state step() already read. No extra
+        loginctl, and no sleep inhibitor.
+        """
+        deadline = self.spurious_until
+        if deadline is None or now < deadline:
+            return
+        self.spurious_until = None
+        if not self.believed_locked:
+            return
+        self.w.note("spurious fp wake, reblank")
+        self.w.screen_off()
 
     def arm_now(self) -> None:
         warm = self.warm
@@ -2121,6 +2222,13 @@ class WarmLoop:
     def step(self) -> None:
         self._step_no += 1
         now = self.clock()
+        try:
+            self._step_locked(now)
+        finally:
+            # After unlock handling, so a PIN in this step is not blanked.
+            self._reblank_if_spurious(self.clock())
+
+    def _step_locked(self, now: float) -> None:
         panel = self.panel()
         signalled = self._signalled()
         self._sleep_events()
@@ -2211,6 +2319,54 @@ class WarmLoop:
         if self.w.policy.why_not() is not None:
             return
         self.arm_now()
+
+
+def focaltech_irq_from(text: str) -> int | None:
+    """Linux IRQ number of a focaltech line in /proc/interrupts, or None."""
+    for line in text.splitlines():
+        if "focaltech" not in line.lower():
+            continue
+        head = line.split(":", 1)[0].strip()
+        try:
+            n = int(head)
+        except ValueError:
+            continue
+        if n > 0:
+            return n
+    return None
+
+
+def wakeup_irq_from(text: str) -> int | None:
+    """IRQ in /sys/power/pm_wakeup_irq. 0 and blank mean not an IRQ wake."""
+    raw = text.strip()
+    if not raw:
+        return None
+    try:
+        n = int(raw)
+    except ValueError:
+        return None
+    return n if n > 0 else None
+
+
+def wake_irq_is_fp(wakeup: int | None, fp: int | None) -> bool:
+    """True when this resume's wakeup IRQ is the fingerprint controller."""
+    return wakeup is not None and fp is not None and wakeup == fp and wakeup > 0
+
+
+def read_fp_irq(path: Path = Path("/proc/interrupts")) -> int | None:
+    try:
+        text = path.read_text()
+    except OSError:
+        return None
+    return focaltech_irq_from(text)
+
+
+def read_wakeup_irq(path: Path = Path("/sys/power/pm_wakeup_irq")) -> int | None:
+    try:
+        text = path.read_text()
+    except OSError:
+        return None
+    return wakeup_irq_from(text)
 
 
 def fp_wake_counts(base: Path = Path("/sys/class/focaltech_fp/focaltech_fp")) -> str:
