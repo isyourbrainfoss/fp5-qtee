@@ -413,8 +413,10 @@ python3 app/test_fp5_qtee_boot.py
 ./session/fp5-qtee-session unlock
 ```
 
-`make -C session test` builds and runs the wire, image, and command
-tests. Those three do not need the phone or the trustlet.
+`make -C session test` builds and runs the wire, image, command, and
+quiesce tests, including a private-bus logind stand-in when
+`dbus-daemon` and the python dbus bindings are installed. Those tests
+do not need the phone or the trustlet.
 
 ## Demo
 
@@ -452,6 +454,8 @@ All of these are read from the environment when the watcher starts.
   arms while the panel is off. Neither turns the panel on, and neither
   wakes a suspended CPU. `FP5_QTEE_WAKE_GRACE_MS` (default 1000) is how
   long after arm the first no-match can be the power-key press.
+- `FP5_QTEE_QUIESCE_MS` is read by `fp5-qtee-session`, not by the
+  watcher. Default 2000, maximum 10000. See Suspend.
 
 ## Lockout state
 
@@ -511,6 +515,11 @@ take a finger after unlock. Nothing is put into `/etc` automatically;
 install steps, the watcher hand-over and rollback are in
 `docs/bengalos-pam-fprintd.md`.
 
+`deploy/qtee-suspend-quiesce/` installs a quiesce build of
+`fp5-qtee-session` under `/var/lib/fp5-qtee/` and points
+`fp5-qtee@.service` at it. It does not write the sysext copy in `/usr`
+and it does not change `fp5-fprintd.service`.
+
 ## SERVE
 
 `fp5-qtee-session serve` stays loaded and waits on stdin. There is no
@@ -539,6 +548,40 @@ prints `SERVE reject unknown`. `cancel` while idle does nothing.
 
 The warm loop sends one `auth` at a time. It unlocks only when
 `AUTH HIT` prints the same attempt number it just sent.
+
+## Suspend
+
+A session that has opened the TEE takes a logind delay inhibitor
+(`what=sleep`, `who=fp5-qtee`, `why=flush RPMB before suspend`,
+`mode=delay`) and listens for `PrepareForSleep`. This includes `serve`
+and the other modes. The fingerprint IRQ is left armed.
+
+On `PrepareForSleep(true)` the session closes a gate. A new trustlet
+command waits until resume. Commands and listener calls already running
+are waited out, GP files that were written or unlinked under
+`/mnt/persist` are fsync'd (the file and its directory), and the
+inhibitor fd is closed so suspend proceeds. The bound is
+`FP5_QTEE_QUIESCE_MS` (default 2000, maximum 10000), read when suspend
+is announced. `0` closes the gate and does not wait. A junk value keeps
+the default. On timeout the session logs `quiesce: TIMEOUT` and
+releases the inhibitor anyway.
+
+A listener request that shows up while the gate is closed is still
+served. QTEE is already inside the command; dropping the request would
+wedge it. The line is `quiesce: listener 0x... served while quiesced`.
+
+`PrepareForSleep(false)` takes the inhibitor again and then opens the
+gate, so a command that was queued (including a touch that woke the
+phone) cannot overlap the next suspend. If logind or the system bus
+cannot be used, the session logs `quiesce: logind unavailable` once
+and does not gate.
+
+Other journal lines: `quiesce: inhibitor held`, `quiesce: drained in`,
+`quiesce: inhibitor released`, `quiesce: inhibitor re-armed`,
+`quiesce: resume, queued=`.
+
+The userspace gate cannot freeze `qcomtee_wq`. A proposed kernel change
+for that worker is in `kernel/proposed/` and is not applied here.
 
 ## Threat model
 

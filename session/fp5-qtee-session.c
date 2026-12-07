@@ -7,6 +7,8 @@
 #include "fp5_fw.h"
 #include "fp5_tee.h"
 #include "fp5_wire.h"
+#include "fp5_quiesce.h"
+#include "fp5_quiesce_bus.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -91,6 +93,15 @@ static void logl(const char *s)
 	fputc('\n', stdout);
 	fflush(stdout);
 	funlockfile(stdout);
+}
+
+/* One per process. The bus thread and the command thread share it. */
+static struct fp5_quiesce *qz;
+static struct fp5_qz_bus *qbus;
+
+static void qz_log(const char *s)
+{
+	logl(s);
 }
 
 static void logf(const char *fmt, ...)
@@ -1007,6 +1018,8 @@ static void serve_gp(struct svc *s, uint8_t *sb, size_t len)
 	}
 	if (gp.act == FP5_GP_UNLINK) {
 		logf("GPFILE UNLINK '%s'", full);
+		if (qz)
+			fp5_quiesce_note_gp(qz, full);
 		if (fp5_gp_unlink_performs())
 			unlink(full);
 		fp5_gp_reply(sb, 0, 0);
@@ -1039,6 +1052,8 @@ static void serve_gp(struct svc *s, uint8_t *sb, size_t len)
 		else
 			got = (uint32_t)n;
 		logf("GPFILE WRITE '%s' off=%d n=%zd", full, gp.off, n);
+		if (n >= 0 && qz)
+			fp5_quiesce_note_gp(qz, full);
 		if (n >= 0 && (fp5_gp_is_template(gp.rel) ||
 			       (gp.off == 0 &&
 				fp5_gp_header_is_template(sb + 0x110, (size_t)n)))) {
@@ -1217,9 +1232,19 @@ static void serve_one(struct svc *s, uint64_t id)
 	struct listener *ls = find_ls(s, id);
 	struct timespec ts;
 	uint8_t *sb;
+	int during = 0;
 
 	if (!ls || !ls->shm.mem)
 		return;
+	/* The gate is at command start. A listener call means QTEE is
+	 * already inside that command; not answering it would wedge QTEE.
+	 * Count it so drain can wait, including ones that arrive after
+	 * the gate has closed. */
+	if (qz)
+		fp5_quiesce_enter_listen(qz, &during);
+	if (during)
+		logf("quiesce: listener 0x%llx served while quiesced (n=%u)",
+		     (unsigned long long)id, fp5_quiesce_listen_during(qz));
 	sb = ls->shm.mem;
 	if (id == LID_GP)
 		serve_gp(s, sb, ls->shm.size);
@@ -1233,6 +1258,8 @@ static void serve_one(struct svc *s, uint64_t id)
 		fp5_ssd_apply(sb, ls->shm.size);
 		logl("SSD status 0");
 	}
+	if (qz)
+		fp5_quiesce_leave_listen(qz);
 }
 
 static void *supp_main(void *arg)
@@ -1480,10 +1507,22 @@ static int send_cmd_inner(struct svc *s, uint32_t cmd, uint32_t plen,
 static int send_cmd(struct svc *s, uint32_t cmd, uint32_t plen, const void *pay,
 		    const char *tag)
 {
-	long long t0 = mono_us();
-	int rc = send_cmd_inner(s, cmd, plen, pay, tag);
+	int queued = 0, held = 0, rc;
+	long long t0;
 
+	/* New trustlet commands wait out suspend. The wait is not part of
+	 * the command time: bench numbers stay the work inside the TA. */
+	if (qz) {
+		if (fp5_quiesce_enter_invoke(qz, &queued) == 0)
+			held = 1;
+		if (queued)
+			logf("quiesce: %s ran after resume", tag);
+	}
+	t0 = mono_us();
+	rc = send_cmd_inner(s, cmd, plen, pay, tag);
 	cmd_all_us += mono_us() - t0;
+	if (held)
+		fp5_quiesce_leave_invoke(qz);
 	return rc;
 }
 
@@ -3912,6 +3951,11 @@ int main(int argc, char **argv)
 	while (!s.ready)
 		usleep(1000);
 	usleep(20 * 1000);
+	qz = fp5_quiesce_create();
+	if (!qz)
+		logl("quiesce: out of memory, RPMB not gated");
+	else if (fp5_qz_bus_start(qz, qz_log, &qbus))
+		qbus = NULL;
 	if (open_and_load(&s, dir)) {
 		rc = 1;
 		goto done;
@@ -4084,6 +4128,14 @@ int main(int argc, char **argv)
 		rc = 1;
 	}
 done:
+	/* Drop the inhibitor before FREE_SPI so exit cannot hold suspend,
+	 * and so that last command is not stuck behind the gate. */
+	if (qbus) {
+		fp5_qz_bus_stop(qbus);
+		qbus = NULL;
+	} else if (qz) {
+		fp5_quiesce_shutdown(qz);
+	}
 	/*
 	 * Hand the SPI bus back before the session goes, as Marcus
 	 * Ramberg's driver does on close: the TA can outlive us, and the
@@ -4105,6 +4157,8 @@ done:
 	qsee_buf = NULL;
 	qsee_delta = NULL;
 	free_bufs(&s);
+	fp5_quiesce_destroy(qz);
+	qz = NULL;
 	logf("session_exit:%d", rc);
 	return rc == 0 ? 0 : 1;
 }

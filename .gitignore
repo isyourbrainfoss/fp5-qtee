@@ -10,4 +10,7 @@ session/test_fp5_share
 __pycache__/
 *.pyc
 session/test_fp5_fw
+session/test_fp5_quiesce
+session/test_fp5_quiesce_bus
+deploy/qtee-suspend-quiesce/fp5-qtee-session
 sysext/cache/

@@ -51,3 +51,24 @@ Short logind suspend ended by RTC (`scripts/fp-wake/test-suspend.sh`):
 
 The serve session kept working after resume (re-armed, TEE commands rc 0).
 Not verified: a real touch while suspended (needs the user's finger).
+
+## Session quiesce at suspend entry
+
+The serve session takes its own logind `delay` inhibitor, separate from
+the watcher's. On `PrepareForSleep(true)` it does not touch the sensor
+IRQ. A new TA command waits. One that has already entered the TEE,
+including the watcher's pre-sleep `auth`, is drained for up to
+`FP5_QTEE_QUIESCE_MS` (default 2000). GP files under `/mnt/persist` are
+fsync'd, then this inhibitor is released so suspend continues. The
+watcher's 1.5 s arm wait is unchanged.
+
+`PrepareForSleep(false)` re-takes the session inhibitor before it runs
+a command that waited. A touch during the closed gate is processed
+after resume. That touch is what woke the phone. If the pre-sleep arm
+has not entered the TEE when the watcher stops waiting, finger-detect
+starts after resume instead of during the suspend handshake. The kernel
+IRQ wake stays armed either way.
+
+If logind is unreachable the session logs `quiesce: logind unavailable`
+once and does not gate. A drain that hits the bound logs
+`quiesce: TIMEOUT` and releases the inhibitor anyway.
