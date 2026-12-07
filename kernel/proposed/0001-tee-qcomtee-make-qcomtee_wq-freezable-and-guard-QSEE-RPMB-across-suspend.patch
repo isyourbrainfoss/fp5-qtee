@@ -1,0 +1,139 @@
+tee: qcomtee: freeze qcomtee_wq and refuse QSEE RPMB SCSI across suspend
+
+Proposal only. Do not apply this on a phone and do not build it from
+this repository. It is not part of the fp5-qtee image.
+
+qcomtee_wq is created with flags 0, so a QTEE object RELEASE stays
+runnable while UFS is suspending and can call scsi_execute_cmd() on
+the RPMB well-known LU. WQ_FREEZABLE makes the freezer wait for a
+worker already inside that command, while the LU is still resumed,
+and then hold new work until thaw.
+
+qsee_rpmb_serve() returns false once PM_SUSPEND_PREPARE has run. It
+does not sleep. qcom_scm_qtee_drain_listeners() still sends the
+listener-response SMC when the callback returns false, so QTEE is not
+left blocked on listener 0x2000. The listener buffer is not filled.
+
+Do not flush qcomtee_wq from the notifier. A failed RELEASE requeues
+onto that same ordered queue, and flush would deadlock.
+
+---
+--- a/drivers/firmware/qcom/qcom_qsee_rpmb.c
++++ b/drivers/firmware/qcom/qcom_qsee_rpmb.c
+@@ -25,6 +25,7 @@
+ 
+ #define pr_fmt(fmt) "qcomtee: " fmt
+ 
++#include <linux/atomic.h>
+ #include <linux/firmware/qcom/qcom_scm.h>
+ #include <linux/firmware/qcom/qcom_tzmem.h>
+ #include <linux/fs.h>
+@@ -37,6 +38,7 @@
+ #include <linux/mutex.h>
+ #include <linux/slab.h>
+ #include <linux/string.h>
++#include <linux/suspend.h>
+ #include <linux/types.h>
+ #include <linux/uaccess.h>
+ #include <asm/barrier.h>
+@@ -104,6 +106,8 @@
+ static void *qsee_rpmb_va;
+ static size_t qsee_rpmb_len;
+ static bool qsee_rpmb_registered;
++/* Set from PM_SUSPEND_PREPARE until PM_POST_SUSPEND. */
++static atomic_t qsee_rpmb_pm_blocked = ATOMIC_INIT(0);
+ static u8 *qsee_rpmb_scratch;		/* 512-byte DMA-friendly scratch */
+ static DEFINE_MUTEX(qsee_rpmb_lock);
+ 
+@@ -445,6 +449,18 @@
+ 	    !qsee_rpmb_va)
+ 		return false;
+ 
++	/*
++	 * Suspend has been announced. Do not sleep here: this runs on the
++	 * SMC thread and on qcomtee_wq, and waiting for resume would stall
++	 * the freezer. Returning false skips SCSI. qcom_scm_qtee_drain_listeners()
++	 * still sends the listener-response SMC, so QTEE is not left blocked.
++	 * The listener buffer is left unchanged.
++	 */
++	if (atomic_read(&qsee_rpmb_pm_blocked)) {
++		pr_warn_ratelimited("qsee rpmb: serve refused, suspend in progress\n");
++		return false;
++	}
++
+ 	mutex_lock(&qsee_rpmb_lock);
+ 	qsee_rpmb_handle(qsee_rpmb_va);
+ 	mutex_unlock(&qsee_rpmb_lock);
+@@ -559,6 +575,35 @@
+ /* Init                                                              */
+ /* ---------------------------------------------------------------- */
+ 
++static int qsee_rpmb_pm_notify(struct notifier_block *nb, unsigned long action,
++			       void *unused)
++{
++	(void)nb;
++	(void)unused;
++	switch (action) {
++	case PM_SUSPEND_PREPARE:
++#ifdef CONFIG_HIBERNATION
++	case PM_HIBERNATION_PREPARE:
++#endif
++		atomic_set(&qsee_rpmb_pm_blocked, 1);
++		break;
++	case PM_POST_SUSPEND:
++#ifdef CONFIG_HIBERNATION
++	case PM_POST_HIBERNATION:
++	case PM_POST_RESTORE:
++#endif
++		atomic_set(&qsee_rpmb_pm_blocked, 0);
++		break;
++	default:
++		break;
++	}
++	return NOTIFY_OK;
++}
++
++static struct notifier_block qsee_rpmb_pm_nb = {
++	.notifier_call = qsee_rpmb_pm_notify,
++};
++
+ static int __init qcom_qsee_rpmb_init(void)
+ {
+ 	static const struct qcom_tzmem_pool_config cfg = {
+@@ -601,6 +646,14 @@
+ 	/* Hook the smcinvoke listener path only once we are ready to serve. */
+ 	qcom_scm_qtee_set_rpmb_handler(qsee_rpmb_serve);
+ 
++	/*
++	 * Refuse new RPMB SCSI once suspend is announced. The freezable
++	 * qcomtee_wq covers the worker; this covers the window before the
++	 * freezer runs. No flush: see qcomtee_wq.
++	 */
++	if (register_pm_notifier(&qsee_rpmb_pm_nb))
++		pr_warn("qsee rpmb: pm notifier failed\n");
++
+ 	/* Best effort: /dev/qsee_log. */
+ 	qsee_log_setup();
+ 
+--- a/drivers/tee/qcomtee/call.c
++++ b/drivers/tee/qcomtee/call.c
+@@ -730,8 +730,17 @@
+ 		goto err_unreg_teedev;
+ 
+ 	platform_set_drvdata(pdev, qcomtee);
+-	/* Start async wq. */
+-	async_wq = alloc_ordered_workqueue("qcomtee_wq", 0);
++	/*
++	 * Object RELEASE is queued here and can enter
++	 * qcom_scm_qtee_invoke_smc(), which serves listener 0x2000 with
++	 * scsi_execute_cmd() on the UFS RPMB LU. flags 0 left that worker
++	 * runnable after UFS had suspended. WQ_FREEZABLE makes the freezer
++	 * wait out a worker already inside that SCSI command while the LU is
++	 * still resumed, then hold new work until thaw. Do not flush this
++	 * queue from a PM notifier: a failed RELEASE requeues onto this same
++	 * ordered queue (drivers/tee/qcomtee/core.c) and flush would deadlock.
++	 */
++	async_wq = alloc_ordered_workqueue("qcomtee_wq", WQ_FREEZABLE);
+ 	if (!async_wq) {
+ 		err = -ENOMEM;
+ 
